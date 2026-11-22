@@ -2,8 +2,7 @@ import * as core from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../constants.js';
 import { getRegexedString, regex_placement } from '../../regex/engine.js';
-import { REVISION, keyOf } from './revisions.js';
-import { restoreMvu, commitMvu, mergeSwipeVariables, finishMvu, mvuTransaction } from './mvu-compat.js';
+import { REVISION, keyOf, mergeSwipeVariables } from './revisions.js';
 
 const TRANSACTION = 'auto_rewrite_inplace';
 const clone = value => structuredClone(value);
@@ -65,11 +64,6 @@ export async function prepareInplace(job, feedback) {
     job.targetSwipe = source.swipes.length;
     source.extra ??= {};
     source.extra[TRANSACTION] = { id: job.id, index: job.index, original: clone(job.original) };
-    // Preserve the old swipe's MVU snapshot; native receive listeners will write
-    // the rewritten state into the new slot using the prepared chat baseline.
-    if (job.mvu && job.original.variables?.[job.attempt.swipeId]) {
-        source.variables[job.attempt.swipeId] = clone(job.original.variables[job.attempt.swipeId]);
-    }
     updateInplacePrompts(job);
     await ctx.saveChat();
 }
@@ -122,7 +116,6 @@ export async function commitInplace(job, result) {
     const final = { ...original, ...clone(result), name: original.name, is_user: false, is_system: false };
     final.extra = clone(result.extra ?? {});
     delete final.extra[TRANSACTION];
-    delete final.extra.auto_rewrite_mvu;
     const parent = original.extra?.[REVISION];
     let originalSwipe = parent?.originalHash ? original.swipes.findIndex(text => fingerprint(text) === parent.originalHash)
         : Number.isInteger(parent?.originalSwipe) ? parent.originalSwipe : job.attempt.swipeId;
@@ -130,7 +123,7 @@ export async function commitInplace(job, result) {
     final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]),
         sourceSwipe: job.attempt.swipeId, rewrittenSwipe: original.swipes.length,
         automatic: job.automatic, timing: { ...job.timing }, inplace: true,
-        stopped: Boolean(job.stopRequested), mvuPending: Boolean(job.mvuPending) };
+        stopped: Boolean(job.stopRequested) };
     // Preserve any native tool-continuation records as an archive on this swipe.
     // Never copy tool invocations into prose or silently discard plugin records.
     const intermediates = ctx.chat.slice(job.index + 1).filter((m, offset) => m !== result
@@ -140,7 +133,6 @@ export async function commitInplace(job, result) {
     final.swipe_id = original.swipes.length;
     final.swipe_info = [...original.swipe_info, info(final)];
     mergeSwipeVariables(original, result, final);
-    commitMvu(job, final);
     // Keep the original message object and let the host own candidate selection events.
     for (const key of Object.keys(job.source)) if (!Object.hasOwn(final, key)) delete job.source[key];
     Object.assign(job.source, final);
@@ -160,14 +152,8 @@ export async function restoreInplace(job) {
     clearInplacePrompts(job);
     const ctx = getContext();
     if (keyOf(ctx) !== job.key || ctx.chat[job.index] !== job.source) return false;
-    if (!job.source.extra?.[TRANSACTION] && job.mvu) {
-        restoreMvu(job);
-        await ctx.saveChat();
-        return true;
-    }
     if (job.source.extra?.[TRANSACTION]?.id !== job.id) return false;
     const owned = ownsInplace(job);
-    restoreMvu(job, { restoreChat: owned });
     const original = clone(job.original);
     for (const key of Object.keys(job.source)) if (!Object.hasOwn(original, key)) delete job.source[key];
     Object.assign(job.source, original);
@@ -188,9 +174,8 @@ export async function recoverInplace() {
             key: keyOf(ctx), prefix: ctx.chat.slice(0, index),
             attempt: { swipeId: record.original.swipe_id ?? 0, text: record.original.mes },
             targetSwipe: record.stopped.targetSwipe, stoppedIndex: record.stopped.resultIndex, timing: record.stopped.timing,
-            automatic: record.stopped.automatic, stopRequested: true, mvu: mvuTransaction(source) };
+            automatic: record.stopped.automatic, stopRequested: true };
         const result = clone(record.stopped.draft);
-        await finishMvu(job, result, () => ownsInplace(job));
         await commitInplace(job, result);
         return 'stopped';
     }

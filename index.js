@@ -7,7 +7,6 @@ import { createRewriteUI } from './ui.js';
 import { createModelRouting } from './model-routing.js';
 import { ensureFeedbackLibrary, composedFeedback, rebindCharacter } from './feedback-library.js';
 import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
-import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
@@ -56,7 +55,6 @@ let pending;
 let running;
 let scheduler;
 let sequence = 0;
-let mvuReadyAt = 0;
 let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
@@ -110,7 +108,6 @@ function rewriteBlocker(ctx = getContext()) {
     if (core.swipeState === SWIPE_STATE.SWIPING) return '正在切换回复版本';
     if (core.swipeState === SWIPE_STATE.EDITING
         || document.querySelector('#chat :is(.edit_textarea, .reasoning_edit_textarea, .mes_edit_textarea)')) return '正在编辑消息';
-    if (mvuBusy()) return '正在解析 MVU 变量';
     return '';
 }
 
@@ -260,8 +257,7 @@ function drainQueue() {
     const blocker = rewriteBlocker(ctx);
     if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
     if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
-    // Capture the finalized text after receive/render handlers and MVU's
-    // extra-model parsing, rather than before their status/variable additions.
+    // Capture the finalized text after the host's receive and render handlers.
     attempt.text = attempt.message.mes;
     if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
     cycle.attempted = true;
@@ -287,8 +283,6 @@ function stoppedReply(job) {
 }
 
 function appendFeedback(ctx, text, job) {
-    // Keep the original assistant text as the draft being reviewed. MVU variables
-    // are temporarily rebased separately, without changing the saved draft text.
     const message = {
         name: ctx.name1,
         is_user: true,
@@ -337,14 +331,11 @@ ${quickText}`)
     running = job;
     setStatus('正在准备重写');
     try {
-        prepareMvu(job);
-        const instruction = feedback + (job.mvu ? mvuFeedback : '');
         if (canRewriteInplace()) {
-            await prepareInplace(job, instruction);
+            await prepareInplace(job, feedback);
         } else {
-            const { message, index } = appendFeedback(ctx, instruction, job);
+            const { message, index } = appendFeedback(ctx, feedback, job);
             job.feedback = message;
-            resetMvuFeedback(job);
             markStaging(job);
             await ctx.saveChat();
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
@@ -352,20 +343,14 @@ ${quickText}`)
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
             await ctx.eventSource.emit(ctx.eventTypes.USER_MESSAGE_RENDERED, index);
             if (!sameJob(job) || getContext().chat.at(-1) !== message) throw new Error('重写已取消或聊天已变化');
-            resetMvuFeedback(job);
         }
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (composerBusy()) {
             throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         }
-        if (job.mvu) {
-            setStatus('等待 MVU 解析窗口');
-            await waitMvuWindow(mvuReadyAt, () => sameJob(job) && (job.inplace ? ownsInplace(job) : getContext().chat.at(-1) === job.feedback));
-            if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
-        }
         // Keep the native event/tool pipeline. CC uses the real swipe handler;
         // older/non-CC installations retain the ordinary-turn fallback.
-        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating && !mvuBusy());
+        job.route = routing.acquire({ ...settings() }, () => sameJob(job) && job.generating);
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         job.generating = true;
         setStatus(`${automatic ? '正在自动重写' : '正在重写'} · ${job.route.label}`);
@@ -381,9 +366,7 @@ ${quickText}`)
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
-        if (!job.stopRequested) setStatus(job.mvu ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
-        await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
-            : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
+        if (!job.stopRequested) setStatus('正在保存重写稿');
         job.timing.finishedAt ??= Date.now();
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
@@ -396,7 +379,6 @@ ${quickText}`)
             }
         }
         setStatus(job.stopRequested ? '已停止，当前重写稿已保留，原稿仍在上一版' : '重写已完成，原稿已保存为上一版');
-        if (job.mvuPending) globalThis.toastr?.info('重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。');
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
         if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
@@ -475,9 +457,6 @@ export function enable() {
     });
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
-        // An MVU extra-model request belongs to the active turn, not a new
-        // user generation that should take over or invalidate the rewrite.
-        if (mvuBusy()) { if (running?.inplace) clearInplacePrompts(running); return; }
         if (running) {
             if (running.inplace) {
                 if (type === 'quiet') { clearInplacePrompts(running); return; }
@@ -505,7 +484,7 @@ export function enable() {
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
             running.replyReceived = true;
-            setStatus(mvuBusy() ? '正文已收到，正在解析 MVU 变量' : '正文已收到，正在完成酒馆收尾');
+            setStatus('正文已收到，正在完成酒馆收尾');
         }
         markStaging(running); ui?.refresh();
         if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
@@ -521,26 +500,18 @@ export function enable() {
         queue();
     });
     subscribe(events.GENERATION_ENDED, () => {
-        if (!running) mvuReadyAt = Date.now() + 3100;
         ui?.refresh(); queue();
     });
     subscribe('generation-notifications:finished', queue);
     subscribe(events.MESSAGE_EDITED, id => {
-        // Automatic finalization may accept MVU's programmatic text additions,
-        // but an explicit user edit still cancels the queued rewrite.
+        // An explicit user edit cancels the queued rewrite.
         if (pending && Number(id) === pending.index) {
             clearPending();
             setStatus('回复已编辑，已取消本次自动重写');
         }
     });
-    subscribe(events.MESSAGE_SWIPED, async id => {
-        const ctx = getContext();
-        if (running || Number(id) !== ctx.chat.length - 1) return;
-        if (syncMvuChat(ctx.chat[Number(id)])) await ctx.saveChat();
-    });
     subscribe(events.GENERATION_STOPPED, generationId => {
-        // Tavern Helper emits this shared event for its own requests, including
-        // MVU extra analysis. Only a native chat stop should cancel the rewrite.
+        // A stop for a Tavern Helper request does not cancel native chat generation.
         if (typeof generationId === 'string' && generationId) return;
         clearPending(); cycle = null;
         const job = running;
