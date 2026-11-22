@@ -141,8 +141,7 @@ export async function commitInplace(job, result) {
     final.swipe_info = [...original.swipe_info, info(final)];
     mergeSwipeVariables(original, result, final);
     commitMvu(job, final);
-    // Keep the original message object and ID. Subscribers see an update/swipe,
-    // not a newly received ordinary chat turn followed by a deletion.
+    // Keep the original message object and let the host own candidate selection events.
     for (const key of Object.keys(job.source)) if (!Object.hasOwn(final, key)) delete job.source[key];
     Object.assign(job.source, final);
     if (ctx.chat.length > job.index + 1) ctx.chat.splice(job.index + 1);
@@ -151,8 +150,6 @@ export async function commitInplace(job, result) {
     ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
     await ctx.saveChat();
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
-    await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_SWIPED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;
     job.source.swipes[job.source.swipe_id] = job.source.mes;
     job.source.swipe_info[job.source.swipe_id] = info(job.source);
