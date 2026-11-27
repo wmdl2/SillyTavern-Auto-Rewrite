@@ -2,7 +2,7 @@ import { createFeedbackLibraryUI } from './feedback-library-ui.js';
 
 function duration(ms) {
     const seconds = Math.max(0, Math.floor(ms / 1000));
-    return seconds < 60 ? `${seconds}秒` : `${Math.floor(seconds / 60)}分${seconds % 60}秒`;
+    return `${seconds}秒`;
 }
 
 function createFloatingMenu() {
@@ -246,7 +246,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         const chatRect = chat.getBoundingClientRect();
         const barRect = bar.getBoundingClientRect();
         if (barRect.height <= 0) return;
-        const clippedBottom = barRect.bottom - (chatRect.bottom - 8);
+        const clippedBottom = barRect.bottom - (chatRect.bottom - 10);
         const partiallyVisible = barRect.top < chatRect.bottom && clippedBottom > 1;
         const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight <= 180;
         if (partiallyVisible || (forceBottom && nearBottom && clippedBottom > 1)) {
@@ -261,7 +261,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         if (available > 0 && row.offsetWidth > 0) {
             row.style.setProperty('--rewrite-row-scale', Math.min(1, available / row.offsetWidth));
         }
-        bar.parentElement.style.setProperty('--rewrite-toolbar-height', bar.offsetHeight + 'px');
         requestAnimationFrame(() => ensureBarVisible(Boolean(shown?.busy)));
     });
     let inlineNetworkLabel;
@@ -581,7 +580,9 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         const quickInput = root.querySelector('[data-quick-input]');
         const resizeQuickInput = () => {
             quickInput.style.height = 'auto';
-            quickInput.style.height = `${Math.min(quickInput.scrollHeight, 92)}px`;
+            const nextHeight = Math.min(quickInput.scrollHeight + 2, 96);
+            quickInput.style.height = `${nextHeight}px`;
+            quickInput.style.overflowY = quickInput.scrollHeight + 2 > 96 ? 'auto' : 'hidden';
         };
         root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
         root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
@@ -628,7 +629,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         }
         const host = view.reply && document.querySelector(`#chat > .mes[mesid="${view.reply.index}"]`);
         if (bar?.parentElement && bar.parentElement !== host) {
-            bar.parentElement.style.removeProperty('--rewrite-toolbar-height');
             bar.remove();
         }
         if (!host) {
@@ -644,7 +644,9 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             toolbarObserver.observe(bar.firstElementChild);
         }
         const mountedNewHost = bar.parentElement !== host;
-        if (mountedNewHost) host.append(bar);
+        if (mountedNewHost) {
+            host.append(bar);
+        }
         bar.dataset.busy = String(view.busy);
         const enteredBusy = view.busy && !wasBusy;
         wasBusy = view.busy;
@@ -652,14 +654,19 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             requestAnimationFrame(() => ensureBarVisible(true));
             setTimeout(() => ensureBarVisible(true), 120);
             setTimeout(() => ensureBarVisible(true), 320);
+            setTimeout(() => ensureBarVisible(true), 600);
+        } else if (view.busy) {
+            requestAnimationFrame(() => ensureBarVisible(false));
         }
 
         const button = bar.querySelector('[data-rewrite]');
         button.hidden = view.busy;
-        button.disabled = view.busy || !view.idle || view.composerBusy;
+        button.disabled = view.busy || view.waiting || !view.canRewrite;
         button.querySelector('span').textContent = view.link ? '再写一版' : '重写正文';
         button.classList.toggle('auto-rewrite-primary', !view.link);
-        button.title = view.blocker || (view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : `重写当前第 ${view.reply.swipeId + 1} 版`);
+        button.title = view.waiting
+            ? '等待保存完成后自动开始重写'
+            : ((view.blocker && view.blocker !== '正在保存聊天') ? view.blocker : view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : `重写当前第 ${view.reply.swipeId + 1} 版`);
 
         // This status is optional on upstream SillyTavern. Its label is replaced
         // per request, so the label from the initial reply cannot enter this row.
@@ -675,11 +682,14 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         const phase = networkPhase === '请求已发出，等待上游响应' ? '等待模型响应' : networkPhase;
         const caption = view.busy
             ? phase ? `重写 · ${phase}` : view.receiving ? '正在重写' : view.status
-            : view.blocker || (view.link?.original ? '原稿' : view.stopped ? '已停止，重写稿已保留' : view.link ? '重写稿' : '');
+            : view.waiting
+                ? (view.waitingReason === '正在保存聊天' ? '等待保存完成，随后自动重写…' : '等待当前操作完成，随后自动重写…')
+                : view.blocker || (view.link?.original ? '原稿' : view.stopped ? '已停止，重写稿已保留' : view.link ? '重写稿' : '');
         const meta = bar.querySelector('.auto-rewrite-meta');
         meta.hidden = !caption;
+        meta.dataset.passive = String(!view.busy && !view.waiting && !view.blocker && !view.stopped);
         const indicator = meta.querySelector('.auto-rewrite-indicator');
-        indicator.hidden = !view.busy || view.cancelled || view.stopping;
+        indicator.hidden = (!view.busy && !view.waiting) || view.cancelled || view.stopping;
         const captionEl = meta.querySelector('[data-caption]');
         if (captionEl.textContent !== caption) captionEl.textContent = caption;
         const jump = bar.querySelector('[data-jump]');
@@ -704,11 +714,16 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         if (quickInput.value !== quick.text) {
             quickInput.value = quick.text;
             quickInput.style.height = 'auto';
-            quickInput.style.height = `${Math.min(quickInput.scrollHeight, 92)}px`;
+            const nextHeight = Math.min(quickInput.scrollHeight + 2, 96);
+            quickInput.style.height = `${nextHeight}px`;
+            quickInput.style.overflowY = quickInput.scrollHeight + 2 > 96 ? 'auto' : 'hidden';
         }
         quickInput.disabled = view.busy;
         const quickModeBtn = bar.querySelector('[data-quick-mode]');
         const isReplace = quick.mode === 'replace';
+        quickInput.placeholder = isReplace
+            ? '仅用模式：请填写本轮修改意见…（Ctrl+Enter 重写）'
+            : '输入即时修改意见…（Ctrl+Enter 立即重写）';
         quickModeBtn.dataset.mode = isReplace ? 'replace' : 'append';
         quickModeBtn.textContent = isReplace ? '仅用' : '追加';
         quickModeBtn.title = isReplace
@@ -717,10 +732,10 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         quickModeBtn.disabled = view.busy;
         const quickRunBtn = bar.querySelector('[data-quick-run]');
         const needText = isReplace && !hasQuickText;
-        quickRunBtn.disabled = view.busy || !view.idle || view.composerBusy || needText;
+        quickRunBtn.disabled = view.busy || view.waiting || !view.canRewrite || needText;
         quickRunBtn.title = needText
             ? '「仅用」模式下请先输入即时修改意见'
-            : (view.blocker || (view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : '按当前即时修改意见立即重写（Ctrl+Enter）'));
+            : (view.waiting ? '等待保存完成后自动开始重写' : ((view.blocker && view.blocker !== '正在保存聊天') ? view.blocker : view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : '按当前即时修改意见立即重写（Ctrl+Enter）'));
         const timing = view.timing;
         const time = bar.querySelector('[data-time]');
         const elapsed = timing ? duration((timing.finishedAt ?? Date.now()) - timing.rewriteStartedAt) : '';
@@ -782,7 +797,6 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         observer?.disconnect();
         chatResizeObserver?.disconnect();
         toolbarObserver.disconnect();
-        bar?.parentElement?.style.removeProperty('--rewrite-toolbar-height');
         if (frame) cancelAnimationFrame(frame);
         clearTimeout(poll); clearInterval(clock);
         menu.destroy();
