@@ -587,12 +587,12 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
         root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
             const nextOpen = !shown?.quick?.open;
-            onQuickChange?.({ open: nextOpen });
+            onQuickChange?.(shown?.reply, { open: nextOpen });
             if (nextOpen) requestAnimationFrame(() => { resizeQuickInput(); quickInput.focus(); });
         });
         quickInput.addEventListener('input', () => {
             resizeQuickInput();
-            onQuickChange?.({ text: quickInput.value });
+            onQuickChange?.(shown?.reply, { text: quickInput.value });
         });
         quickInput.addEventListener('keydown', event => {
             event.stopPropagation();
@@ -602,12 +602,12 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
                 if (!runBtn.disabled) onRewrite(shown?.reply);
             } else if (event.key === 'Escape') {
                 event.preventDefault();
-                onQuickChange?.({ open: false });
+                onQuickChange?.(shown?.reply, { open: false });
             }
         });
         root.querySelector('[data-quick-mode]').addEventListener('click', () => {
             const nextMode = shown?.quick?.mode === 'replace' ? 'append' : 'replace';
-            onQuickChange?.({ mode: nextMode });
+            onQuickChange?.(shown?.reply, { mode: nextMode });
         });
         root.querySelector('[data-quick-run]').addEventListener('click', () => onRewrite(shown?.reply));
         root.querySelector('[data-jump]').addEventListener('click', () => {

@@ -9,7 +9,7 @@ import { normalizeEntry, ensureFeedbackLibrary, composedFeedback, rebindCharacte
 import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback, fingerprint } from './revisions.js';
 
 const KEY = 'rewrite_writer';
 const RUNTIME = Symbol.for('st.auto-rewrite.standalone');
@@ -239,21 +239,37 @@ let sequence = 0;
 let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
+let quickDraftFloor = null;
 
-function getQuickDraft(key = chatKey()) {
-    let draft = quickDrafts.get(key);
-    if (!draft) {
-        draft = { text: '', mode: 'append', open: false };
-        quickDrafts.set(key, draft);
-    }
-    return draft;
+function quickDraftKey(reply) {
+    const created = reply.message.gen_started || reply.message.send_date || fingerprint(reply.text);
+    return JSON.stringify([reply.swipeId, created]);
 }
 
-function updateQuickDraft(patch = {}) {
-    const draft = getQuickDraft();
+function clearQuickDrafts() {
+    quickDrafts.clear();
+    quickDraftFloor = null;
+}
+
+function getQuickDraft(reply) {
+    if (reply && (quickDraftFloor?.key !== reply.key || quickDraftFloor.index !== reply.index)) {
+        clearQuickDrafts();
+        quickDraftFloor = { key: reply.key, index: reply.index };
+    }
+    return quickDrafts.get(reply?.quickKey) ?? { text: '', mode: 'append', open: false };
+}
+
+function updateQuickDraft(attempt, patch = {}) {
+    const ctx = getContext();
+    if (running || !attempt?.quickKey || !matches(attempt, ctx) || quickDraftKey(attempt) !== attempt.quickKey) {
+        ui?.refresh();
+        return;
+    }
+    const draft = getQuickDraft(attempt);
     if (typeof patch.text === 'string') draft.text = patch.text;
     if (patch.mode === 'append' || patch.mode === 'replace') draft.mode = patch.mode;
     if (typeof patch.open === 'boolean') draft.open = patch.open;
+    quickDrafts.set(attempt.quickKey, draft);
     ui?.refresh();
 }
 const routing = createModelRouting();
@@ -342,13 +358,14 @@ function matches(attempt, ctx = getContext(), checkText = true) {
 function latestReply(ctx = getContext()) {
     const message = ctx.chat.at(-1);
     if (!isSingleChat(ctx) || !message || message.is_user || message.is_system || !message.mes?.trim() || message.mes.trim() === '...') return null;
-    return { key: chatKey(ctx), index: ctx.chat.length - 1, message, text: message.mes, swipeId: message.swipe_id ?? 0 };
+    const reply = { key: chatKey(ctx), index: ctx.chat.length - 1, message, text: message.mes, swipeId: message.swipe_id ?? 0 };
+    return { ...reply, quickKey: quickDraftKey(reply) };
 }
 
 function view() {
     const ctx = getContext();
-    const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
-        ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled } : latestReply(ctx);
+    const job = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source ? running : null;
+    const reply = job ? liveReply(job) ?? { ...job.attempt, message: job.source, preview: !job.cancelled } : latestReply(ctx);
     const saved = reply?.message.extra?.[REVISION];
     const blocker = rewriteBlocker(ctx);
     // The native target swipe may be one past the array end until the first
@@ -363,7 +380,7 @@ function view() {
         idle: !blocker, canRewrite: !running && !busyComposer && (!blocker || blocker === '正在保存聊天'),
         waiting, waitingReason: waiting ? manualWait.blocker : '',
         blocker, composerBusy: busyComposer, timing: running?.timing ?? saved?.timing,
-        quick: { ...getQuickDraft(reply?.key ?? chatKey(ctx)) } };
+        quick: { ...getQuickDraft(job?.attempt ?? reply) } };
 }
 
 async function openVersions() {
@@ -420,7 +437,8 @@ async function manualRewrite(attempt) {
             if (!installed || running || waitId !== manualWaitId) return;
             const nextCtx = getContext();
             const nextReply = latestReply(nextCtx);
-            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index || composerBusy()) {
+            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index
+                || nextReply.swipeId !== reply.swipeId || nextReply.quickKey !== reply.quickKey || composerBusy()) {
                 return;
             }
             reply = nextReply;
@@ -525,7 +543,7 @@ function appendFeedback(ctx, text, job) {
 async function rewrite(attempt, automatic = true, notice = null) {
     if (running) { notice?.finish(false); return; }
     const ctx = getContext();
-    const quick = getQuickDraft(attempt.key);
+    const quick = getQuickDraft(attempt);
     const quickText = quick.text.trim();
     const quickMode = quick.mode === 'replace' ? 'replace' : 'append';
     const baseFeedback = composedFeedback(settings()).text;
@@ -544,7 +562,7 @@ ${quickText}`)
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key, index: attempt.index, attempt, source: attempt.message,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
-        cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(), quickUsedText: quickText,
+        cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(),
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
     running = job;
     setStatus('正在准备重写');
@@ -589,13 +607,7 @@ ${quickText}`)
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
-        if (!job.stopRequested && !job.cancelled && job.quickUsedText) {
-            const currentQuick = getQuickDraft(job.key);
-            if (currentQuick.text.trim() === job.quickUsedText) {
-                currentQuick.text = '';
-                currentQuick.open = false;
-            }
-        }
+        if (!job.stopRequested && !job.cancelled && quickText) quick.open = false;
         setStatus(job.stopRequested ? '已停止，当前重写稿已保留，原稿仍在上一版' : '重写已完成，原稿已保存为上一版');
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
@@ -709,11 +721,9 @@ export function enable() {
         const ctx = getContext();
         const stream = ctx.streamingProcessor;
         if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
-        const message = ctx.chat.at(-1);
-        const text = message?.mes;
-        if (chatKey(ctx) !== cycle.key || Number(id) !== ctx.chat.length - 1 || !message
-            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
-        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
+        const reply = latestReply(ctx);
+        if (!reply || reply.key !== cycle.key || Number(id) !== reply.index) return;
+        pending = { ...reply, cycleId: cycle.id };
         cycle.notice ??= beginNotice();
         queue();
     });
@@ -758,6 +768,9 @@ export function enable() {
         setStatus('上下文已切换，等待下一次生成');
         ui?.sync();
         void recoverInterrupted();
+    });
+    subscribe(events.CHAT_CHANGED, () => {
+        if (quickDraftFloor?.key !== chatKey()) clearQuickDrafts();
     });
     subscribe(events.CHAT_LOADED, () => { ui?.install(); void recoverInterrupted(); });
     for (const type of [events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,

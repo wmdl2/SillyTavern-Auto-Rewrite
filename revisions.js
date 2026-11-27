@@ -7,7 +7,7 @@ export const TEMP = 'auto_rewrite_temporary';
 const RECEIPT = 'st.auto-rewrite.pending:';
 export const keyOf = ctx => `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
 
-function fingerprint(text) {
+export function fingerprint(text) {
     // Native swipe generation can temporarily expose an unfilled array slot.
     if (typeof text !== 'string') return null;
     let value = 2166136261;
