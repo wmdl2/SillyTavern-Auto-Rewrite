@@ -865,7 +865,8 @@ details[open] > .auto-rewrite-disclosure::after { transform: rotate(225deg); }
         align-items: center;
         gap: 5px;
     }
-    .auto-rewrite-actions [data-rewrite] { order: 1; }
+    .auto-rewrite-actions [data-rewrite],
+    .auto-rewrite-actions [data-reuse-recipe] { order: 1; }
     .auto-rewrite-actions [data-quick-toggle] { order: 2; }
     .auto-rewrite-actions [data-jump] { order: 3; }
     .auto-rewrite-meta {
@@ -927,12 +928,14 @@ details[open] > .auto-rewrite-disclosure::after { transform: rotate(225deg); }
         padding: 0 10px;
     }
     /* Secondary buttons become crisp icon pills on mobile so everything fits cleanly between < and 1/1 > */
+    .auto-rewrite-actions [data-reuse-recipe],
     .auto-rewrite-actions [data-quick-toggle],
     .auto-rewrite-actions [data-jump] {
         width: 28px;
         min-width: 28px;
         padding: 0;
     }
+    .auto-rewrite-actions [data-reuse-recipe] > span,
     .auto-rewrite-actions [data-quick-toggle] > span:not(.auto-rewrite-quick-dot),
     .auto-rewrite-actions [data-jump] > span,
     .auto-rewrite-actions .auto-rewrite-quick-toggle > span {

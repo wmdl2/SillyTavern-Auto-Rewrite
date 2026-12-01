@@ -242,7 +242,7 @@ function setDropdownButton(btn, items, value) {
     btn.dataset.value = value;
 }
 
-export function createRewriteUI({ getSettings, getView, onVersions, getRouting, onRoute, onRefreshModels, onMainProfile, onMainModel, onRefreshMainModels, onAuto, onQuickChange, onLibraryChange, onRewrite, onJump, onMutation }) {
+export function createRewriteUI({ getSettings, getView, onVersions, getRouting, onRoute, onRefreshModels, onMainProfile, onMainModel, onRefreshMainModels, onAuto, onQuickChange, onLibraryChange, onRewrite, onReuseRecipe, onJump, onMutation }) {
     let settingsLauncher, settingsEntry, bar, dialog, observer, chatResizeObserver, frame, poll, clock, shown, wasBusy = false;
     const ensureBarVisible = (forceBottom = false) => {
         if (!bar?.isConnected || bar.hidden) return;
@@ -602,6 +602,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         root.setAttribute('aria-label', '正文重写');
         root.innerHTML = `<div class="auto-rewrite-row"><div class="auto-rewrite-main">
             <button type="button" class="auto-rewrite-primary" data-rewrite><i class="fa-solid fa-pen-nib" aria-hidden="true"></i><span>重写正文</span></button>
+            <button type="button" data-reuse-recipe hidden title="沿用上次的待改稿和即时意见" aria-label="复用上次重写"><i class="fa-solid fa-repeat" aria-hidden="true"></i><span>复用上次</span></button>
             <button type="button" class="auto-rewrite-quick-trigger" data-quick-toggle aria-expanded="false" title="展开或收起本轮即时修改意见"><i class="fa-solid fa-comment-dots" aria-hidden="true"></i><span>即时意见</span><span class="auto-rewrite-quick-dot" data-quick-dot hidden></span></button>
             <div class="auto-rewrite-meta" hidden>
                 <i class="fa-solid fa-circle-notch auto-rewrite-indicator" aria-hidden="true" hidden></i>
@@ -626,6 +627,7 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
             quickInput.style.overflowY = quickInput.scrollHeight + 2 > 96 ? 'auto' : 'hidden';
         };
         root.querySelector('[data-rewrite]').addEventListener('click', () => onRewrite(shown?.reply));
+        root.querySelector('[data-reuse-recipe]').addEventListener('click', () => onReuseRecipe(shown?.reply));
         root.querySelector('[data-quick-toggle]').addEventListener('click', () => {
             const nextOpen = !shown?.quick?.open;
             onQuickChange?.(shown?.reply, { open: nextOpen });
@@ -708,6 +710,10 @@ export function createRewriteUI({ getSettings, getView, onVersions, getRouting, 
         button.title = view.waiting
             ? '等待保存完成后自动开始重写'
             : ((view.blocker && view.blocker !== '正在保存聊天') ? view.blocker : view.composerBusy ? '请先发送或清空输入框中的草稿与附件' : `重写当前第 ${view.reply.swipeId + 1} 版`);
+
+        const reuse = bar.querySelector('[data-reuse-recipe]');
+        reuse.hidden = view.busy || !view.canReuseRecipe;
+        reuse.disabled = view.waiting || !view.canRewrite;
 
         // This status is optional on upstream SillyTavern. Its label is replaced
         // per request, so the label from the initial reply cannot enter this row.

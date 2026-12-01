@@ -240,6 +240,7 @@ let status = '等待下一次生成';
 const subscriptions = [];
 const quickDrafts = new Map();
 let quickDraftFloor = null;
+let lastRewriteRecipe = null;
 
 function quickDraftKey(reply) {
     const created = reply.message.gen_started || reply.message.send_date || fingerprint(reply.text);
@@ -249,6 +250,17 @@ function quickDraftKey(reply) {
 function clearQuickDrafts() {
     quickDrafts.clear();
     quickDraftFloor = null;
+    lastRewriteRecipe = null;
+}
+
+function getLastRewriteRecipe(reply) {
+    const recipe = lastRewriteRecipe;
+    if (!recipe || !reply || reply.key !== recipe.key || reply.message !== recipe.message) return null;
+    const swipeId = recipe.sourceSwipe;
+    const text = reply.message.swipes?.[swipeId];
+    if (typeof text !== 'string') return null;
+    const info = swipeId === reply.swipeId ? reply.message : reply.message.swipe_info?.[swipeId];
+    return quickDraftKey({ message: info ?? {}, text, swipeId }) === recipe.sourceKey ? recipe : null;
 }
 
 function getQuickDraft(reply) {
@@ -378,6 +390,7 @@ function view() {
         receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived && !running.stopRequested && !running.cancelled),
         canBrowse: Boolean(running && !running.cancelled && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source),
         idle: !blocker, canRewrite: !running && !busyComposer && (!blocker || blocker === '正在保存聊天'),
+        canReuseRecipe: Boolean(!job && canRewriteInplace() && getLastRewriteRecipe(reply)),
         waiting, waitingReason: waiting ? manualWait.blocker : '',
         blocker, composerBusy: busyComposer, timing: running?.timing ?? saved?.timing,
         quick: { ...getQuickDraft(job?.attempt ?? reply) } };
@@ -405,7 +418,7 @@ async function openVersions() {
 let manualWaitId = 0;
 let manualWait = null;
 
-async function manualRewrite(attempt) {
+async function manualRewrite(attempt, reuse = false) {
     if (running) return;
     const ctx = getContext();
     let reply = latestReply(ctx);
@@ -419,6 +432,11 @@ async function manualRewrite(attempt) {
     }
     if (composerBusy()) {
         globalThis.toastr?.info('请先发送或清空输入框中的草稿与附件。');
+        ui?.refresh();
+        return;
+    }
+    const recipe = reuse ? getLastRewriteRecipe(reply) : null;
+    if (reuse && (!recipe || !canRewriteInplace())) {
         ui?.refresh();
         return;
     }
@@ -437,10 +455,9 @@ async function manualRewrite(attempt) {
             if (!installed || running || waitId !== manualWaitId) return;
             const nextCtx = getContext();
             const nextReply = latestReply(nextCtx);
-            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index
-                || nextReply.swipeId !== reply.swipeId || nextReply.quickKey !== reply.quickKey || composerBusy()) {
-                return;
-            }
+            if (!nextReply || nextReply.key !== reply.key || nextReply.index !== reply.index || composerBusy()) return;
+            if (recipe ? getLastRewriteRecipe(nextReply) !== recipe
+                : nextReply.swipeId !== reply.swipeId || nextReply.quickKey !== reply.quickKey) return;
             reply = nextReply;
             blocker = rewriteBlocker(nextCtx);
         }
@@ -458,7 +475,7 @@ async function manualRewrite(attempt) {
     }
     clearPending();
     if (cycle) cycle.attempted = true;
-    void rewrite(reply, false);
+    void rewrite(reply, false, null, recipe);
 }
 
 async function jump(attempt, target) {
@@ -540,10 +557,12 @@ function appendFeedback(ctx, text, job) {
     return { message, index };
 }
 
-async function rewrite(attempt, automatic = true, notice = null) {
+async function rewrite(attempt, automatic = true, notice = null, recipe = null) {
     if (running) { notice?.finish(false); return; }
     const ctx = getContext();
-    const quick = getQuickDraft(attempt);
+    const inplace = canRewriteInplace();
+    if (recipe && (!inplace || getLastRewriteRecipe(attempt) !== recipe)) return;
+    const quick = recipe?.quick ?? getQuickDraft(attempt);
     const quickText = quick.text.trim();
     const quickMode = quick.mode === 'replace' ? 'replace' : 'append';
     const baseFeedback = composedFeedback(settings()).text;
@@ -562,12 +581,13 @@ ${quickText}`)
     const job = { id: `rewrite-${now.toString(36)}-${Math.random().toString(36).slice(2)}`,
         key: attempt.key, index: attempt.index, attempt, source: attempt.message,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
+        draftSwipe: recipe?.sourceSwipe, draftText: recipe ? attempt.message.swipes[recipe.sourceSwipe] : undefined,
         cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(),
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now } };
     running = job;
     setStatus('正在准备重写');
     try {
-        if (canRewriteInplace()) {
+        if (inplace) {
             await prepareInplace(job, feedback);
         } else {
             const { message, index } = appendFeedback(ctx, feedback, job);
@@ -607,7 +627,11 @@ ${quickText}`)
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
-        if (!job.stopRequested && !job.cancelled && quickText) quick.open = false;
+        if (!job.stopRequested && !job.cancelled && !recipe && quickText) quick.open = false;
+        if (job.inplace && !job.stopRequested && sameJob(job) && getContext().chat.at(-1) === job.source) {
+            lastRewriteRecipe = recipe ?? { key: job.key, message: job.source, sourceSwipe: attempt.swipeId,
+                sourceKey: attempt.quickKey, quick: { text: quickText, mode: quickMode } };
+        }
         setStatus(job.stopRequested ? '已停止，当前重写稿已保留，原稿仍在上一版' : '重写已完成，原稿已保存为上一版');
     } catch (error) {
         job.timing.finishedAt ??= Date.now();
@@ -657,7 +681,7 @@ export function enable() {
     scheduler = createBackgroundScheduler(drainQueue);
     globalThis[RUNTIME] = { disable };
     const { eventTypes: events } = getContext();
-    ui = createRewriteUI({ getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onJump: jump,
+    ui = createRewriteUI({ getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onReuseRecipe: attempt => manualRewrite(attempt, true), onJump: jump,
         getRouting: () => routing.describe(settings()),
         onRoute: value => { Object.assign(settings(), value); getContext().saveSettingsDebounced(); },
         onRefreshModels: signal => routing.refreshModels({ ...settings() }, signal),

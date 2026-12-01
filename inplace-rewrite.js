@@ -88,7 +88,7 @@ export function updateInplacePrompts(job, type = 'swipe') {
     // tool exchange, rather than being repeated after its results.
     const tail = getContext().chat.slice(job.index);
     const depth = type === 'swipe' ? 0 : tail.filter(m => !m.is_system || Array.isArray(m.extra?.tool_invocations)).length;
-    const draft = getRegexedString(job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
+    const draft = getRegexedString(job.draftText ?? job.original.mes, regex_placement.AI_OUTPUT, { isPrompt: true, depth: depth + 1 });
     const feedback = getRegexedString(job.inplaceFeedback, regex_placement.USER_INPUT, { isPrompt: true, depth });
     // Native CC in-chat injection visits newest first (user, assistant), then
     // inserts at the start of chatHistory: assistant draft -> user feedback.
@@ -197,12 +197,13 @@ export async function commitInplace(job, result) {
     const final = { ...original, ...clone(result), name: original.name, is_user: false, is_system: false };
     final.extra = clone(result.extra ?? {});
     delete final.extra[TRANSACTION];
-    const parent = original.extra?.[REVISION];
+    const sourceSwipe = job.draftSwipe ?? job.attempt.swipeId;
+    const parent = job.draftSwipe == null ? original.extra?.[REVISION] : original.swipe_info[sourceSwipe]?.extra?.[REVISION];
     let originalSwipe = parent?.originalHash ? original.swipes.findIndex(text => fingerprint(text) === parent.originalHash)
-        : Number.isInteger(parent?.originalSwipe) ? parent.originalSwipe : job.attempt.swipeId;
-    if (originalSwipe < 0 || originalSwipe >= original.swipes.length) originalSwipe = job.attempt.swipeId;
+        : Number.isInteger(parent?.originalSwipe) ? parent.originalSwipe : sourceSwipe;
+    if (originalSwipe < 0 || originalSwipe >= original.swipes.length) originalSwipe = sourceSwipe;
     final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]),
-        sourceSwipe: job.attempt.swipeId, rewrittenSwipe: original.swipes.length,
+        sourceSwipe, rewrittenSwipe: original.swipes.length,
         automatic: job.automatic, timing: { ...job.timing }, inplace: true,
         stopped: Boolean(job.stopRequested) };
     // Preserve any native tool-continuation records as an archive on this swipe.
